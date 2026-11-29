@@ -175,39 +175,44 @@ class MainActivity : ComponentActivity() {
         }
 
     /**
-     * BroadcastReceiver for USB device detachment events.
+     * BroadcastReceiver for USB attach and detach.
      *
-     * Provides immediate detection when the Carlinkit adapter is physically
-     * disconnected, enabling faster recovery than waiting for USB transfer errors
-     * to surface. Filters to known Carlinkit VID/PID pairs before signaling
-     * [CarlinkManager.onUsbDeviceDetached] — other USB device events are ignored.
+     * Detach: immediate detection of physical removal (faster than waiting for transfer
+     * errors). Attach: lets a re-plug short-circuit the reconnect backoff. Both filter to
+     * known Carlinkit VID/PID pairs; other USB devices are ignored.
      */
-    private val usbDetachReceiver =
+    private val usbHotplugReceiver =
         object : BroadcastReceiver() {
             override fun onReceive(
                 context: Context,
                 intent: Intent,
             ) {
-                if (UsbManager.ACTION_USB_DEVICE_DETACHED == intent.action) {
-                    val device =
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
-                        } else {
-                            @Suppress("DEPRECATION")
-                            intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
-                        }
+                val device =
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+                    } ?: return
+                if (!KnownDevices.isKnownDevice(device.vendorId, device.productId)) return
 
-                    device?.let {
-                        // Only handle if it's a known Carlinkit device
-                        if (KnownDevices.isKnownDevice(it.vendorId, it.productId)) {
-                            logWarn(
-                                "[USB_DETACH] Carlinkit device detached: VID=0x${it.vendorId.toString(16)} " +
-                                    "PID=0x${it.productId.toString(16)} path=${it.deviceName}",
-                                tag = "MAIN",
-                            )
-                            // Notify CarlinkManager of the detachment (null-safe)
-                            carlinkManager?.onUsbDeviceDetached()
-                        }
+                when (intent.action) {
+                    UsbManager.ACTION_USB_DEVICE_DETACHED -> {
+                        logWarn(
+                            "[USB_DETACH] Carlinkit device detached: VID=0x${device.vendorId.toString(16)} " +
+                                "PID=0x${device.productId.toString(16)} path=${device.deviceName}",
+                            tag = "MAIN",
+                        )
+                        carlinkManager?.onUsbDeviceDetached()
+                    }
+
+                    UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
+                        logInfo(
+                            "[USB_ATTACH] Carlinkit device attached: VID=0x${device.vendorId.toString(16)} " +
+                                "PID=0x${device.productId.toString(16)} path=${device.deviceName}",
+                            tag = "MAIN",
+                        )
+                        carlinkManager?.onUsbDeviceAttached()
                     }
                 }
             }
@@ -255,8 +260,8 @@ class MainActivity : ComponentActivity() {
         // Request permissions if needed (location is chained after mic dialog)
         requestMicrophonePermission()
 
-        // Register USB detachment receiver for immediate disconnect detection
-        registerUsbDetachReceiver()
+        // Register USB attach/detach receiver for immediate hotplug detection
+        registerUsbHotplugReceiver()
 
         // Launch CarAppActivity to trigger Templates Host → cluster binding chain.
         // Skipped entirely when cluster navigation is disabled — no reason to start
@@ -342,14 +347,10 @@ class MainActivity : ComponentActivity() {
                 launchCarAppActivity()
             }
 
-            // Auto-connect when adapter re-enumerates (e.g., after reboot or replug)
-            val manager = carlinkManager
-            if (manager != null && manager.state == CarlinkManager.State.DISCONNECTED) {
-                logInfo("[LIFECYCLE] Manager disconnected — auto-starting connection", tag = "MAIN")
-                CoroutineScope(Dispatchers.IO).launch {
-                    manager.start()
-                }
-            }
+            // Auto-connect when adapter re-enumerates (e.g., after reboot or replug).
+            // Routed through onUsbDeviceAttached so a duplicate attach (runtime receiver +
+            // this intent) cannot start two connections.
+            carlinkManager?.onUsbDeviceAttached()
         }
     }
 
@@ -359,8 +360,8 @@ class MainActivity : ComponentActivity() {
         // Drop any decoder-probe result still in flight (isDestroyed also guards it).
         managerInitGeneration++
 
-        // Unregister USB detachment receiver
-        unregisterUsbDetachReceiver()
+        // Unregister USB attach/detach receiver
+        unregisterUsbHotplugReceiver()
 
         // Release the CarlinkManager (it detaches its transport callback from the
         // MediaSession but does NOT release it — see CarlinkManager.release KDoc).
@@ -997,19 +998,20 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * Registers the USB detachment BroadcastReceiver.
-     *
-     * This enables immediate detection of physical adapter removal,
-     * providing faster recovery than waiting for USB transfer errors.
+     * Registers the USB attach/detach receiver (both actions, one filter).
      */
-    private fun registerUsbDetachReceiver() {
-        val filter = IntentFilter(UsbManager.ACTION_USB_DEVICE_DETACHED)
+    private fun registerUsbHotplugReceiver() {
+        val filter =
+            IntentFilter().apply {
+                addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+                addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
+            }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(usbDetachReceiver, filter, RECEIVER_NOT_EXPORTED)
+            registerReceiver(usbHotplugReceiver, filter, RECEIVER_NOT_EXPORTED)
         } else {
-            registerReceiver(usbDetachReceiver, filter)
+            registerReceiver(usbHotplugReceiver, filter)
         }
-        logInfo("[USB_DETACH] Registered USB detachment receiver", tag = "MAIN")
+        logInfo("[USB_HOTPLUG] Registered USB attach/detach receiver", tag = "MAIN")
     }
 
     /**
@@ -1096,15 +1098,15 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * Unregisters the USB detachment BroadcastReceiver.
+     * Unregisters the USB attach/detach receiver.
      */
-    private fun unregisterUsbDetachReceiver() {
+    private fun unregisterUsbHotplugReceiver() {
         try {
-            unregisterReceiver(usbDetachReceiver)
-            logInfo("[USB_DETACH] Unregistered USB detachment receiver", tag = "MAIN")
+            unregisterReceiver(usbHotplugReceiver)
+            logInfo("[USB_HOTPLUG] Unregistered USB attach/detach receiver", tag = "MAIN")
         } catch (e: IllegalArgumentException) {
             // Receiver was not registered or already unregistered
-            logWarn("[USB_DETACH] Receiver already unregistered: ${e.message}", tag = "MAIN")
+            logWarn("[USB_HOTPLUG] Receiver already unregistered: ${e.message}", tag = "MAIN")
         }
     }
 }
