@@ -74,4 +74,17 @@ internal object ReconnectPlan {
         released: Boolean,
         disconnected: Boolean,
     ): Boolean = !released && disconnected
+
+    /**
+     * Whether another permission dialog may be shown. [requests] is the number already
+     * shown this session cycle; the budget counts DIALOGS, so after the second denial the
+     * answer is false and the user is not asked a third time.
+     */
+    fun shouldRetryPermission(requests: Int): Boolean = requests < PERMISSION_BUDGET
+
+    /**
+     * After the backoff delay elapses, only attempt if the manager is still disconnected.
+     * A session that recovered on its own must not be restarted by a stale timer.
+     */
+    fun shouldAttemptAfterDelay(disconnected: Boolean): Boolean = disconnected
 }

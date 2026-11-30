@@ -97,4 +97,32 @@ class ReconnectPlanTest {
         assertEquals(listOf(2_000L, 4_000L, 8_000L, 16_000L, 30_000L), delays)
         assertEquals(ReconnectPlan.USB_BUDGET, attempts)
     }
+
+    // ---- Grafts: permission cap, suppression at fire time, attach dedupe ------------------
+
+    @Test
+    fun permissionDialogIsShownExactlyTheBudgetThenStops() {
+        // Simulate the call site: a dialog was denied (requests++), then ask about a retry.
+        var requests = 0
+        val retried = mutableListOf<Boolean>()
+        repeat(5) {
+            requests++
+            retried += ReconnectPlan.shouldRetryPermission(requests)
+        }
+        // After denial 1 the second dialog is allowed; after denial 2 no further dialog is
+        // shown, so the user is prompted exactly PERMISSION_BUDGET times in total.
+        assertEquals(listOf(true, false, false, false, false), retried)
+    }
+
+    @Test
+    fun noPermissionRetryBeforeAnyDialog() {
+        assertTrue(ReconnectPlan.shouldRetryPermission(0))
+    }
+
+    @Test
+    fun delayedAttemptIsSuppressedWhenSessionRecovered() {
+        // The timer fires after the delay; a session that came back must not be restarted.
+        assertFalse(ReconnectPlan.shouldAttemptAfterDelay(disconnected = false))
+        assertTrue(ReconnectPlan.shouldAttemptAfterDelay(disconnected = true))
+    }
 }

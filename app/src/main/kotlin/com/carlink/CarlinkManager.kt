@@ -187,11 +187,9 @@ class CarlinkManager(
         private const val USB_WAIT_PERIOD_MS = 3000L
         private const val PAIR_TIMEOUT_MS = 15000L
 
-        // Auto-reconnect: the curve, per-cause budgets and status text live in
-        // [ReconnectPlan] (pure, JVM-tested); this class owns only the attempt counters.
-
-        // At most this many USB permission dialogs per session cycle.
-        private const val MAX_PERMISSION_REQUESTS = 2
+        // Auto-reconnect: the curve, per-cause budgets, status text and the permission
+        // dialog cap all live in [ReconnectPlan] (pure, JVM-tested); this class owns only
+        // the attempt counters.
 
         // Surface debouncing - wait for size to stabilize before updating codec
         private const val SURFACE_DEBOUNCE_MS = 150L
@@ -510,14 +508,24 @@ class CarlinkManager(
     // Auto-reconnect on USB disconnect. The cause distinguishes a mid-session drop (retry
     // freely) from a failed discovery/permission/init (bounded, and only after a prior
     // session — see ReconnectPlan.eligible).
+    //
+    // THREADING: these fields are written from the main-thread state machine (handleError,
+    // stop, PLUGGED) AND from the USB read thread (handleError via AdapterDriver's
+    // errorHandler), so every read-modify-write below holds [reconnectLock]. Before this,
+    // the same fields were mutated unsynchronized — an inherited hazard, now closed.
+    private val reconnectLock = Any()
     private var reconnectJob: Job? = null
     private var reconnectAttempts: Int = 0
     private var reconnectCause: ReconnectPlan.Cause? = null
 
-    /** USB permission dialogs shown this session cycle; capped at [MAX_PERMISSION_REQUESTS]. */
+    /** USB permission dialogs shown this session cycle; capped by [ReconnectPlan]. */
     private var permissionRequests: Int = 0
 
-    /** Guards a duplicate attach-driven start() (runtime receiver + activity intent). */
+    /**
+     * Guards an attach-driven start(). Covers BOTH the immediate-reconnect branch (a pending
+     * backoff) and the fresh-start branch, so the runtime broadcast and a re-delivered
+     * activity intent cannot each launch a start().
+     */
     private val attachStartInFlight = AtomicBoolean(false)
 
     // Status escalation: detect degraded adapter states and give actionable user feedback.
@@ -1059,7 +1067,7 @@ class CarlinkManager(
             // Cap the number of permission dialogs per session cycle; each retry can re-show
             // the dialog, and on GM AAOS 14+ the request may never be reachable at all.
             permissionRequests++
-            if (permissionRequests <= MAX_PERMISSION_REQUESTS) {
+            if (ReconnectPlan.shouldRetryPermission(permissionRequests)) {
                 scheduleReconnect(ReconnectPlan.Cause.PERMISSION)
             } else {
                 logWarn("[RECONNECT] Permission denied $permissionRequests times — not asking again", tag = Logger.Tags.USB)
@@ -2035,8 +2043,10 @@ class CarlinkManager(
                 cancelDelayedKeyframe() // Stop any existing timer (clean slate)
 
                 // Reset reconnect attempts and escalation on successful connection
-                reconnectAttempts = 0
-                reconnectCause = null
+                synchronized(reconnectLock) {
+                    reconnectAttempts = 0
+                    reconnectCause = null
+                }
                 permissionRequests = 0
                 consecutiveNoResponse = 0
                 shortLivedStreamingCount = 0
@@ -2199,13 +2209,16 @@ class CarlinkManager(
                     // Real disconnects come via UnpluggedMessage (0x04)
                     logDebug("[WIFI] Adapter WiFi status: not connected", tag = Logger.Tags.ADAPTR)
                 } else if (message.command == CommandMapping.SCANNING_DEVICE) {
-                    if (hadPriorSession && reconnectAttempts > 0) {
+                    // Snapshot under the lock: this runs on the USB read thread while the
+                    // reconnect loop mutates the counter from the main thread.
+                    val attemptsNow = synchronized(reconnectLock) { reconnectAttempts }
+                    if (hadPriorSession && attemptsNow > 0) {
                         // Pattern B: adapter alive and scanning, but phone lost after a prior session.
                         // Adapter's wireless subsystem may be stuck.
                         setStatusText("Box scanning — phone not reconnecting")
                         logWarn(
                             "[ESCALATION] Pattern B: adapter scanning after prior session " +
-                                "(reconnect attempt $reconnectAttempts)",
+                                "(reconnect attempt $attemptsNow)",
                             tag = Logger.Tags.ADAPTR,
                         )
                     } else {
@@ -3216,10 +3229,6 @@ class CarlinkManager(
      * Gives up after the cause's budget to prevent infinite loops.
      */
     private fun scheduleReconnect(cause: ReconnectPlan.Cause = ReconnectPlan.Cause.USB) {
-        // Cancel any existing reconnect attempt
-        reconnectJob?.cancel()
-        reconnectJob = null
-
         // A released manager's scope is cancelled (the job below would never run), but the
         // startConnectionForeground call below would still start the process-global FGS.
         if (released) return
@@ -3228,56 +3237,56 @@ class CarlinkManager(
             return
         }
 
-        // A new cause starts its own budget; the same cause keeps counting.
-        reconnectAttempts = ReconnectPlan.attemptsFor(reconnectCause, reconnectAttempts, cause)
-        reconnectCause = cause
-        val budget = ReconnectPlan.budget(cause)
+        // Decide the attempt under the lock: a new cause starts its own budget, the same
+        // cause keeps counting, and the previous job is cancelled atomically with the swap.
+        val (attempt, budget, giveUp) =
+            synchronized(reconnectLock) {
+                reconnectJob?.cancel()
+                reconnectJob = null
 
-        if (reconnectAttempts >= budget) {
-            logWarn(
-                "[RECONNECT] Max attempts ($budget) reached for $cause, giving up. " +
-                    "noResponse=$consecutiveNoResponse shortSessions=$shortLivedStreamingCount hadPrior=$hadPriorSession",
-                tag = Logger.Tags.USB,
-            )
-            // After give-up: reconnectAttempts is reset to 0, but shortLivedStreamingCount
-            // / consecutiveNoResponse are NOT reset. A user who manually taps reconnect
-            // after give-up will immediately trip Pattern A/C escalation on the first
-            // failure. Intentional so the escalation context survives the "give up" → "user
-            // retries" boundary; but the UX can surprise.
-            reconnectAttempts = 0
-            reconnectCause = null
-            val giveUpMessage =
-                when {
-                    cause != ReconnectPlan.Cause.USB -> ReconnectPlan.giveUpStatus(cause, hadPriorSession)
-                    consecutiveNoResponse >= 2 -> "Box not responding — reboot box"
-                    shortLivedStreamingCount >= SHORT_SESSION_ESCALATION_COUNT -> "Connection unstable — reboot box"
-                    else -> ReconnectPlan.giveUpStatus(cause, hadPriorSession)
+                val attempts = ReconnectPlan.attemptsFor(reconnectCause, reconnectAttempts, cause)
+                reconnectCause = cause
+                val max = ReconnectPlan.budget(cause)
+                if (attempts >= max) {
+                    // After give-up: reconnectAttempts is reset to 0, but
+                    // shortLivedStreamingCount / consecutiveNoResponse are NOT reset. A user
+                    // who manually taps reconnect after give-up will immediately trip
+                    // Pattern A/C escalation on the first failure. Intentional so the
+                    // escalation context survives the "give up" → "user retries" boundary;
+                    // but the UX can surprise.
+                    reconnectAttempts = 0
+                    reconnectCause = null
+                    Triple(attempts, max, true)
+                } else {
+                    reconnectAttempts = attempts + 1
+                    Triple(attempts + 1, max, false)
                 }
-            setStatusText(giveUpMessage)
-            // Stop FGS since we're no longer attempting to reconnect
-            CarlinkMediaBrowserService.stopConnectionForeground(context)
+            }
+
+        if (giveUp) {
+            onReconnectBudgetExhausted(cause, budget)
             return
         }
 
         // Maintain foreground priority during reconnect delay to prevent LMK kill
         CarlinkMediaBrowserService.startConnectionForeground(context)
 
-        val delay = ReconnectPlan.delay(reconnectAttempts + 1)
-        reconnectAttempts++
+        val delay = ReconnectPlan.delay(attempt)
 
         logInfo(
-            "[RECONNECT] Scheduling $cause attempt $reconnectAttempts/$budget in ${delay}ms",
+            "[RECONNECT] Scheduling $cause attempt $attempt/$budget in ${delay}ms",
             tag = Logger.Tags.USB,
         )
 
-        setStatusText(ReconnectPlan.status(cause, reconnectAttempts))
+        setStatusText(ReconnectPlan.status(cause, attempt))
 
-        reconnectJob =
+        val job =
             scope.launch {
                 delay(delay)
 
-                // Only attempt if still disconnected
-                if (state == State.DISCONNECTED) {
+                // Only attempt if still disconnected — a session that recovered on its own
+                // must not be restarted by this stale timer.
+                if (ReconnectPlan.shouldAttemptAfterDelay(state == State.DISCONNECTED)) {
                     logInfo("[RECONNECT] Attempting reconnection...", tag = Logger.Tags.USB)
                     try {
                         withContext(Dispatchers.IO) { start() }
@@ -3287,10 +3296,33 @@ class CarlinkManager(
                     }
                 } else {
                     logInfo("[RECONNECT] Already connected, cancelling reconnect", tag = Logger.Tags.USB)
-                    reconnectAttempts = 0
-                    reconnectCause = null
+                    synchronized(reconnectLock) {
+                        reconnectAttempts = 0
+                        reconnectCause = null
+                    }
                 }
             }
+        synchronized(reconnectLock) { reconnectJob = job }
+    }
+
+    /** Budget spent: log, publish the most actionable status, and stop the FGS. */
+    private fun onReconnectBudgetExhausted(cause: ReconnectPlan.Cause, budget: Int) {
+        logWarn(
+            "[RECONNECT] Max attempts ($budget) reached for $cause, giving up. " +
+                "noResponse=$consecutiveNoResponse shortSessions=$shortLivedStreamingCount hadPrior=$hadPriorSession",
+            tag = Logger.Tags.USB,
+        )
+        // The Pattern A/C texts set by handleError are more actionable than the generic
+        // give-up text, so they win when the USB cause tripped an escalation.
+        val giveUpMessage =
+            when {
+                cause != ReconnectPlan.Cause.USB -> ReconnectPlan.giveUpStatus(cause, hadPriorSession)
+                consecutiveNoResponse >= 2 -> "Box not responding — reboot box"
+                shortLivedStreamingCount >= SHORT_SESSION_ESCALATION_COUNT -> "Connection unstable — reboot box"
+                else -> ReconnectPlan.giveUpStatus(cause, hadPriorSession)
+            }
+        setStatusText(giveUpMessage)
+        CarlinkMediaBrowserService.stopConnectionForeground(context)
     }
 
     /**
@@ -3304,18 +3336,29 @@ class CarlinkManager(
             logInfo("[USB] Attach ignored (released=$released state=$state)", tag = Logger.Tags.USB)
             return
         }
-        if (reconnectJob?.isActive == true) {
-            logInfo("[USB] Re-plug during backoff — reconnecting immediately", tag = Logger.Tags.USB)
-            reconnectJob?.cancel()
-            reconnectJob = null
-            scope.launch(Dispatchers.IO) { start() }
-            return
-        }
+        // One guard for both branches: a re-plug can arrive as a runtime broadcast AND as a
+        // re-delivered activity intent, and each would otherwise launch its own start().
         if (!attachStartInFlight.compareAndSet(false, true)) {
             logInfo("[USB] Attach start already in flight — ignoring duplicate", tag = Logger.Tags.USB)
             return
         }
-        logInfo("[USB] Attach while disconnected — starting connection", tag = Logger.Tags.USB)
+
+        val hadPendingBackoff =
+            synchronized(reconnectLock) {
+                val pending = reconnectJob?.isActive == true
+                reconnectJob?.cancel()
+                reconnectJob = null
+                pending
+            }
+
+        logInfo(
+            if (hadPendingBackoff) {
+                "[USB] Re-plug during backoff — reconnecting immediately"
+            } else {
+                "[USB] Attach while disconnected — starting connection"
+            },
+            tag = Logger.Tags.USB,
+        )
         scope.launch(Dispatchers.IO) {
             try {
                 start()
@@ -3329,10 +3372,12 @@ class CarlinkManager(
      * Cancel any pending reconnect attempt.
      */
     private fun cancelReconnect() {
-        reconnectJob?.cancel()
-        reconnectJob = null
-        reconnectAttempts = 0
-        reconnectCause = null
+        synchronized(reconnectLock) {
+            reconnectJob?.cancel()
+            reconnectJob = null
+            reconnectAttempts = 0
+            reconnectCause = null
+        }
     }
 
     private fun clearPairTimeout() {
